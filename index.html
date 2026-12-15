@@ -1154,7 +1154,7 @@ function topbar() {
   <nav class="nav">${tabs.map(([k, l]) => `<button class="${UI.view === k || (k === 'roster' && UI.view === 'create') ? 'on' : ''}" data-a="go" data-v="${k}" ${UI.view === k ? 'aria-current="page"' : ''}>${l}</button>`).join('')}</nav>
   <div class="sp"></div>
   ${c && UI.view !== 'sheet' && UI.view !== 'create' ? `<div class="chip-active" data-a="go" data-v="sheet" title="Open sheet"><div class="av" style="${avatar(c)}"></div><b>${esc(c.name || 'Unnamed')}</b></div>` : ''}
-  <button class="btn" data-a="auth" title="Account and cloud sync" style="padding:8px 12px">${Cloud.user ? '☁ ' + esc((Cloud.user.email || Cloud.user.user_metadata?.full_name || 'Synced').split('@')[0]) : 'Sign in'}</button>
+  <button class="btn" data-a="auth" title="Account and cloud sync" style="padding:8px 12px;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${Cloud.user ? '☁ ' + esc(cloudDisplayName()) : 'Sign in'}</button>
   <button class="iconbtn ${DB.settings.sound ? 'on' : ''}" data-a="sound" title="Sound ${DB.settings.sound ? 'on' : 'off'}">${DB.settings.sound ? IC.sound : IC.mute}</button>`;
 }
 
@@ -2185,6 +2185,7 @@ ACT.authGoogle = () => cloudSignIn('google');
 ACT.authDiscord = () => cloudSignIn('discord');
 ACT.authEmail = () => { const v = document.querySelector('#authEmail')?.value?.trim(); if (!v || !v.includes('@')) return toast('Enter a valid email', 'var(--fear)'); cloudEmail(v); };
 ACT.authSync = () => cloudPull(false);
+ACT.authNameSave = () => cloudSaveUsername(document.querySelector('#authName')?.value);
 ACT.authOut = async () => { try { await Cloud.sb?.auth.signOut(); } catch (e) {} Cloud.user = null; cloudStatus('local'); UI.modal = null; toast('Signed out — local saving stays on'); render(); };
 ACT.sound = () => { DB.settings.sound = !DB.settings.sound; save(); render(); if (DB.settings.sound) SFX.hope(); };
 ACT.open = id => { DB.activeId = id; UI.view = 'sheet'; UI.sheetTab = 'play'; save(); SFX.whoosh(); render(); };
@@ -2844,6 +2845,39 @@ async function cloudPush() {
 }
 let cloudPushT = null;
 function cloudQueuePush() { if (!Cloud.user) return; clearTimeout(cloudPushT); cloudPushT = setTimeout(cloudPush, 1200); }
+function cloudLocalNameKey() { return Cloud.user ? 'kyberheart.displayName.' + Cloud.user.id : null; }
+function cloudDisplayName() {
+  const u = Cloud.user; if (!u) return 'Sign in';
+  const m = u.user_metadata || {};
+  let local = null; try { local = localStorage.getItem(cloudLocalNameKey()); } catch (e) {}
+  return (m.display_name || m.username || local || m.full_name || m.name || m.user_name || (u.email || 'Synced').split('@')[0] || 'Synced').toString().trim() || 'Synced';
+}
+function validUsername(raw) {
+  const name = (raw || '').toString().trim().replace(/\s+/g, ' ');
+  if (name.length < 2 || name.length > 32) return { error: 'Username must be 2–32 characters' };
+  if (!/^[\p{L}\p{N}][\p{L}\p{N} _.\-']*$/u.test(name)) return { error: 'Use letters, numbers, spaces, _ . - or \'' };
+  return { name };
+}
+async function cloudSaveUsername(raw) {
+  if (!Cloud.user) return toast('Sign in first to change your username', 'var(--fear)');
+  const v = validUsername(raw);
+  if (v.error) return toast(v.error, 'var(--fear)', 4);
+  const name = v.name;
+  try { localStorage.setItem(cloudLocalNameKey(), name); } catch (e) {}
+  try {
+    if (!Cloud.sb) await cloudInit();
+    const { data, error } = await Cloud.sb.auth.updateUser({ data: { display_name: name, username: name } });
+    if (error) throw error;
+    if (data?.user) Cloud.user = data.user;
+    else Cloud.user = { ...Cloud.user, user_metadata: { ...(Cloud.user.user_metadata || {}), display_name: name, username: name } };
+    toast('Username updated to ' + name, 'var(--gold2)');
+  } catch (e) {
+    console.warn('username update', e);
+    Cloud.user = { ...Cloud.user, user_metadata: { ...(Cloud.user.user_metadata || {}), display_name: name, username: name } };
+    toast('Username saved on this device — cloud update failed', 'var(--fear)', 5);
+  }
+  render();
+}
 async function cloudSignIn(provider) {
   try {
     if (!Cloud.sb) await cloudInit();
@@ -2862,7 +2896,12 @@ async function cloudEmail(email) {
 function mAuth() {
   const u = Cloud.user;
   const body = u
-    ? `<div class="muted">Signed in as <b>${esc(u.email || u.user_metadata?.full_name || 'crew member')}</b>.<br>Your crew, ships and settings sync to your account. Status: <b>${esc(Cloud.state)}</b>${Cloud.lastSync ? ' · last sync ' + Cloud.lastSync.toLocaleTimeString() : ''}.<br>Local saving on this device always stays on as a fallback.</div>`
+    ? `<div class="col">
+         <label class="muted" for="authName">Username</label>
+         <div class="row"><input class="inp" id="authName" type="text" value="${esc(cloudDisplayName())}" maxlength="32" autocomplete="nickname" data-enter="authNameSave" style="flex:1" aria-describedby="authNameHint"><button class="btn gold" data-a="authNameSave">Save username</button></div>
+         <div id="authNameHint" class="muted">2–32 characters. Letters, numbers, spaces, _ . - ' — shown in the top bar and synced to your account.</div>
+         <div class="muted">Signed in as <b>${esc(u.email || cloudDisplayName())}</b>.<br>Your crew, ships and settings sync to your account. Status: <b>${esc(Cloud.state)}</b>${Cloud.lastSync ? ' · last sync ' + Cloud.lastSync.toLocaleTimeString() : ''}.<br>Local saving on this device always stays on as a fallback.</div>
+       </div>`
     : `<div class="muted" style="margin-bottom:12px">Sign in to sync your crew and ships across devices. Playing signed-out still works — everything saves on this device.</div>
        <div class="col">
          <button class="btn gold" data-a="authGoogle">Continue with Google</button>
