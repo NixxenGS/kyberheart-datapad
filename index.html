@@ -889,7 +889,7 @@ const UI = {
 };
 const cur = () => DB.chars.find(c => c.id === DB.activeId) || null;
 const curShip = () => DB.ships.find(s => s.id === DB.activeShip) || null;
-function save() { Store.save(); }
+function save() { Store.save(); cloudQueuePush(); }
 
 /* ---------------- sound + feel ---------------- */
 const SFX = (() => {
@@ -1154,6 +1154,7 @@ function topbar() {
   <nav class="nav">${tabs.map(([k, l]) => `<button class="${UI.view === k || (k === 'roster' && UI.view === 'create') ? 'on' : ''}" data-a="go" data-v="${k}" ${UI.view === k ? 'aria-current="page"' : ''}>${l}</button>`).join('')}</nav>
   <div class="sp"></div>
   ${c && UI.view !== 'sheet' && UI.view !== 'create' ? `<div class="chip-active" data-a="go" data-v="sheet" title="Open sheet"><div class="av" style="${avatar(c)}"></div><b>${esc(c.name || 'Unnamed')}</b></div>` : ''}
+  <button class="btn" data-a="auth" title="Account and cloud sync" style="padding:8px 12px">${Cloud.user ? '☁ ' + esc((Cloud.user.email || Cloud.user.user_metadata?.full_name || 'Synced').split('@')[0]) : 'Sign in'}</button>
   <button class="iconbtn ${DB.settings.sound ? 'on' : ''}" data-a="sound" title="Sound ${DB.settings.sound ? 'on' : 'off'}">${DB.settings.sound ? IC.sound : IC.mute}</button>`;
 }
 
@@ -1634,7 +1635,7 @@ function logHTML() {
 /* ---------------- MODALS ---------------- */
 function modalHTML() {
   const M = UI.modal; if (!M) return '';
-  const fn = { pdf: mPdf, export: mExport, import: mImport, gunner: mGunner, levelUp: mLevel, rest: mRest, damage: mDamage, weapon: mWeapon, armor: mArmor, addCard: mAddCard, death: mDeath, confirm: mConfirm, newShip: mNewShip, shipDmg: mShipDmg, note: mNote }[M.type];
+  const fn = { auth: mAuth, pdf: mPdf, export: mExport, import: mImport, gunner: mGunner, levelUp: mLevel, rest: mRest, damage: mDamage, weapon: mWeapon, armor: mArmor, addCard: mAddCard, death: mDeath, confirm: mConfirm, newShip: mNewShip, shipDmg: mShipDmg, note: mNote }[M.type];
   return `<div class="mback" data-a="mbg">${fn(M)}</div>`;
 }
 const mShell = (title, body, foot = '', cls = '', au = '') => `<div class="modal ${cls}" data-stop="1"><div class="mh"><div><div class="eyebrow">${aure(au || title, 7)}</div><div class="h2" style="margin-top:4px">${title}</div></div><button class="iconbtn x" data-a="mclose">${IC.x}</button></div><div class="mb">${body}</div>${foot ? `<div class="mf">${foot}</div>` : ''}</div>`;
@@ -2179,6 +2180,12 @@ document.addEventListener('keydown', e => {
 
 /* ---------- navigation ---------- */
 ACT.go = v => { if (v === 'sheet' && !cur() && DB.chars.length) DB.activeId = DB.chars[0].id; UI.view = v; SFX.tick(); render(); };
+ACT.auth = () => { UI.modal = { type: 'auth' }; render(); };
+ACT.authGoogle = () => cloudSignIn('google');
+ACT.authDiscord = () => cloudSignIn('discord');
+ACT.authEmail = () => { const v = document.querySelector('#authEmail')?.value?.trim(); if (!v || !v.includes('@')) return toast('Enter a valid email', 'var(--fear)'); cloudEmail(v); };
+ACT.authSync = () => cloudPull(false);
+ACT.authOut = async () => { try { await Cloud.sb?.auth.signOut(); } catch (e) {} Cloud.user = null; cloudStatus('local'); UI.modal = null; toast('Signed out — local saving stays on'); render(); };
 ACT.sound = () => { DB.settings.sound = !DB.settings.sound; save(); render(); if (DB.settings.sound) SFX.hope(); };
 ACT.open = id => { DB.activeId = id; UI.view = 'sheet'; UI.sheetTab = 'play'; save(); SFX.whoosh(); render(); };
 ACT.stab = v => { UI.sheetTab = v; SFX.tick(); render(); };
@@ -2764,6 +2771,110 @@ function seedExample() {
   DB.chars.push(c); DB.activeId = c.id;
 }
 
+
+/* ---------------- cloud: Supabase login + sync (Google / Discord / email) ----------------
+   Backend: existing Supabase project (same login as Twilight Sword app).
+   Table: public.kyberheart_saves (one row per user, whole datapad JSON, RLS owner-only).
+   Schema: supabase/schema.sql in the repo. Local storage always works as fallback. */
+const CLOUD_CFG = {
+  url: 'https://yzbaurqgmaboyqfxdozr.supabase.co',
+  key: 'sb_publishable_KGnxSyE9q8I_8kvi5yGekw_qqRD6yoW',
+  sdk: 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.js',
+  table: 'kyberheart_saves',
+};
+const Cloud = { sb: null, user: null, state: 'local', lastSync: null, pushing: false, dirty: false };
+function cloudStatus(t) { Cloud.state = t; }
+function loadSdk() {
+  return new Promise((ok, no) => {
+    if (window.supabase?.createClient) return ok();
+    const t = document.createElement('script'); t.src = CLOUD_CFG.sdk;
+    t.onload = () => ok(); t.onerror = () => no(new Error('sdk')); document.head.appendChild(t);
+  });
+}
+async function cloudInit() {
+  try {
+    await loadSdk();
+    Cloud.sb = window.supabase.createClient(CLOUD_CFG.url, CLOUD_CFG.key, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true, flowType: 'pkce' } });
+    const { data } = await Cloud.sb.auth.getSession();
+    Cloud.user = data.session?.user || null;
+    Cloud.sb.auth.onAuthStateChange((_e, session) => {
+      const was = Cloud.user?.id, now = session?.user?.id;
+      Cloud.user = session?.user || null;
+      if (now && now !== was) cloudPull(true);
+      render();
+    });
+    if (Cloud.user) await cloudPull(true);
+    else cloudStatus('local');
+  } catch (e) { console.warn('cloud init', e); cloudStatus('local'); }
+  render();
+}
+async function cloudPull(first) {
+  if (!Cloud.sb || !Cloud.user) return;
+  cloudStatus('syncing'); render();
+  try {
+    const { data, error } = await Cloud.sb.from(CLOUD_CFG.table).select('data,updated_at').eq('user_id', Cloud.user.id).maybeSingle();
+    if (error) throw error;
+    if (data?.data?.chars) {
+      // First sign-in on this device: union-merge by id so nothing local is lost; cloud wins on same id.
+      const cloud = data.data;
+      if (first) {
+        const byId = (a, b) => { const m = new Map(a.map(x => [x.id, x])); b.forEach(x => m.set(x.id, x)); return [...m.values()]; };
+        DB = { ...DB, ...cloud, chars: byId(DB.chars, cloud.chars || []), ships: byId(DB.ships, cloud.ships || []), settings: { ...DB.settings, ...cloud.settings } };
+      } else DB = { ...DB, ...cloud, settings: { ...DB.settings, ...cloud.settings } };
+      DB.chars.forEach(hydrate);
+      if (!DB.chars.some(c => c.id === DB.activeId)) DB.activeId = DB.chars[0]?.id || null;
+      LocalAdapter.save(DB); render();
+      toast('Crew synced from the cloud', 'var(--gold2)');
+      await cloudPush();
+    } else await cloudPush();
+    cloudStatus('synced'); Cloud.lastSync = new Date();
+  } catch (e) { console.warn('cloud pull', e); cloudStatus('error'); toast('Cloud sync unavailable — saving on this device', 'var(--fear)', 4); }
+  render();
+}
+async function cloudPush() {
+  if (!Cloud.sb || !Cloud.user || Cloud.pushing) { if (Cloud.user) Cloud.dirty = true; return; }
+  Cloud.pushing = true; Cloud.dirty = false;
+  try {
+    const { error } = await Cloud.sb.from(CLOUD_CFG.table).upsert({ user_id: Cloud.user.id, data: DB, updated_at: new Date().toISOString() });
+    if (error) throw error;
+    cloudStatus('synced'); Cloud.lastSync = new Date();
+  } catch (e) { console.warn('cloud push', e); cloudStatus('error'); Cloud.dirty = true; }
+  Cloud.pushing = false;
+  if (Cloud.dirty) setTimeout(cloudPush, 1500);
+}
+let cloudPushT = null;
+function cloudQueuePush() { if (!Cloud.user) return; clearTimeout(cloudPushT); cloudPushT = setTimeout(cloudPush, 1200); }
+async function cloudSignIn(provider) {
+  try {
+    if (!Cloud.sb) await cloudInit();
+    const { error } = await Cloud.sb.auth.signInWithOAuth({ provider, options: { redirectTo: location.origin + location.pathname } });
+    if (error) throw error;
+  } catch (e) { toast('Sign-in failed: ' + (e.message || e), 'var(--fear)', 5); }
+}
+async function cloudEmail(email) {
+  try {
+    if (!Cloud.sb) await cloudInit();
+    const { error } = await Cloud.sb.auth.signInWithOtp({ email, options: { emailRedirectTo: location.origin + location.pathname } });
+    if (error) throw error;
+    toast('Check your email for the sign-in link', 'var(--gold2)', 5); UI.modal = null; render();
+  } catch (e) { toast('Email sign-in failed: ' + (e.message || e), 'var(--fear)', 5); }
+}
+function mAuth() {
+  const u = Cloud.user;
+  const body = u
+    ? `<div class="muted">Signed in as <b>${esc(u.email || u.user_metadata?.full_name || 'crew member')}</b>.<br>Your crew, ships and settings sync to your account. Status: <b>${esc(Cloud.state)}</b>${Cloud.lastSync ? ' · last sync ' + Cloud.lastSync.toLocaleTimeString() : ''}.<br>Local saving on this device always stays on as a fallback.</div>`
+    : `<div class="muted" style="margin-bottom:12px">Sign in to sync your crew and ships across devices. Playing signed-out still works — everything saves on this device.</div>
+       <div class="col">
+         <button class="btn gold" data-a="authGoogle">Continue with Google</button>
+         <button class="btn" data-a="authDiscord">Continue with Discord</button>
+         <div class="row"><input id="authEmail" type="email" placeholder="you@example.com" autocomplete="email" style="flex:1"><button class="btn" data-a="authEmail">Email link</button></div>
+       </div>`;
+  const foot = u
+    ? `<button class="btn" data-a="authSync">Sync now</button><button class="btn" data-a="authOut">Sign out</button><button class="btn gold" data-a="mclose">Done</button>`
+    : `<button class="btn" data-a="mclose">Stay local</button>`;
+  return mShell('Account & Sync', body, foot, 'narrow', 'SYNC');
+}
+
 /* ---------- boot ---------- */
 const SHIP_FEAT = { 'Astromech Socket': 'A droid companion can ride along and Help.', 'Docking Ring': 'It needs an external hyperdrive ring to jump.', 'Force-Responsive': 'A Force Adept can make maneuvers with their Focus trait instead of Agility.', 'Escape Pods': "The crew always survives the ship's destruction.", 'Prisoner Cells': 'Secure cells for captured bounties.' };
 function normShipFeatures(list) {
@@ -2778,7 +2889,7 @@ function normShipFeatures(list) {
   aurePattern();
   $('#fab').innerHTML = IC.dice.replace('<svg', '<svg style="color:var(--gold2)"');
   UI.view = 'roster';
-  render(); save();
+  render(); save(); cloudInit();
   addEventListener('pagehide', () => { try { Store.adapter.save(DB); } catch (e) { } });
 })();
 
